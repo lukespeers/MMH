@@ -24,6 +24,7 @@ Output: `bin\Debug\net10.0-windows7.0\MMH.exe`. A running MMH.exe locks this fol
 - **Main window**: clicking a profile card selects it (Edit mode and the Layout editor work on the selected profile); each card's Apply button applies it. The Active pill comes from the live display state (`Get-DisplayInfo`), not the last profile applied.
   - Each card's small display icons draw the profile's saved layout (position, portrait/landscape, size by resolution) when it has one; displays that are off or not in the layout are plain boxes. Slots (DisplayConfig `DisplayId`) are matched to layout keys through the GDI device name while a display is on, else through the hardware id in its `DevicePath` (e.g. `DELA114`).
   - A monitor's key (`MonitorInfo.Key`) is the **active** monitor on its output: `\\.\DISPLAYn` also lists monitors that were attached to it before.
+  - Layouts saved before that fix (#23) can hold a wrong or duplicated key. `LayoutStore.RepairKeys` re-points such an entry to the one connected, not-yet-used monitor with the same resolution, saves, and logs `Layout repaired: ...`. It runs on each live display read, before the Layout editor opens and before a layout is restored.
 - **Identify Monitors**: `MonitorBadgeWindow`, a full-screen overlay in the same clover style. Esc or a click closes every monitor's overlay.
 
 ## Files at runtime

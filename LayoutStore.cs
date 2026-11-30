@@ -68,6 +68,57 @@ namespace MMH
             Number = m.Index,
         };
 
+        /// <summary>
+        /// Fixes saved entries filed under the wrong monitor id. Builds before #23 could save a monitor under
+        /// the id of another monitor that had once been attached to the same output, so the entry matched no
+        /// connected monitor ("not connected") or duplicated another entry's id.
+        /// An entry is re-pointed only when exactly one connected monitor fits: not already used by that
+        /// layout, and the same resolution (either way round). Returns a description of each change; saves if any.
+        /// </summary>
+        public List<string> RepairKeys(List<MonitorHelper.MonitorInfo> live)
+        {
+            var changes = new List<string>();
+            var liveByKey = live.Where(m => !string.IsNullOrEmpty(m.Key))
+                .GroupBy(m => m.Key).ToDictionary(g => g.Key, g => g.First());
+
+            foreach (var (name, entries) in _data)
+            {
+                // Entries that really are a connected monitor: one per monitor, and its size must match.
+                var claimed = new HashSet<string>();
+                var suspect = new List<Entry>();
+                foreach (var group in entries.GroupBy(e => e.Key))
+                {
+                    if (!liveByKey.TryGetValue(group.Key, out var m))
+                    {
+                        suspect.AddRange(group);
+                        continue;
+                    }
+                    var keep = group.Where(e => SameSize(e, m))
+                        .OrderByDescending(e => e.Number == m.Index).FirstOrDefault();
+                    if (keep != null) claimed.Add(group.Key);
+                    suspect.AddRange(group.Where(e => e != keep));
+                }
+
+                foreach (var e in suspect)
+                {
+                    var fits = liveByKey.Values.Where(m => !claimed.Contains(m.Key) && SameSize(e, m)).ToList();
+                    if (fits.Count > 1) fits = fits.Where(m => m.Index == e.Number).ToList();
+                    if (fits.Count != 1) continue;
+
+                    var m = fits[0];
+                    changes.Add($"{name}: {e.Width}x{e.Height} entry moved from {e.Key} to {m.Key} (monitor {m.Index})");
+                    e.Key = m.Key;
+                    claimed.Add(m.Key);
+                }
+            }
+
+            if (changes.Count > 0) Write();
+            return changes;
+        }
+
+        private static bool SameSize(Entry e, MonitorHelper.MonitorInfo m) =>
+            (e.Width == m.Width && e.Height == m.Height) || (e.Width == m.Height && e.Height == m.Width);
+
         public void Clear(int profile)
         {
             if (_data.Remove(Key(profile))) Write();
@@ -94,7 +145,7 @@ namespace MMH
         /// </summary>
         public static List<MonitorHelper.LayoutTarget>? Plan(List<Entry> layout, List<MonitorHelper.MonitorInfo> live, out string reason)
         {
-            var byKey = layout.ToDictionary(e => e.Key, e => e);
+            var byKey = layout.GroupBy(e => e.Key).ToDictionary(g => g.Key, g => g.First()); // tolerate duplicate ids
             var primary = live.FirstOrDefault(m => m.IsPrimary);
             if (primary == null || !byKey.TryGetValue(primary.Key, out var p))
             {
