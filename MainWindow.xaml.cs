@@ -146,6 +146,7 @@ namespace MMH
 
             _liveReadFailed = result == null;
             _liveDisplays = result?.State;
+            RepairLayoutKeys();
             if (result != null) UpdateDisplayKeys(result.Value.Devices);
             _selectedProfile ??= DetermineActiveProfile().Profile ?? _orientationStore?.LastProfile ?? 1;
             UpdateCards();
@@ -234,6 +235,14 @@ namespace MMH
                 var keys = knownKeys.Where(k => HardwareId(k, '\\') == hw).ToList();
                 if (keys.Count == 1) _displayKeys[id] = keys[0];
             }
+        }
+
+        // Re-points saved layout entries filed under the wrong monitor id (see LayoutStore.RepairKeys).
+        private void RepairLayoutKeys()
+        {
+            if (_layoutStore == null) return;
+            foreach (var change in _layoutStore.RepairKeys(MonitorHelper.GetAllMonitors()))
+                AppendLog($"Layout repaired: {change}");
         }
 
         // Second segment of a device path: \\?\DISPLAY#DELA114#... or MONITOR\DELA114\{...}\0004 -> DELA114.
@@ -702,6 +711,7 @@ namespace MMH
         /// </summary>
         private async Task RestoreSavedLayoutAsync(int profile)
         {
+            RepairLayoutKeys();
             var layout = _layoutStore?.Get(profile);
             if (layout == null) return;
 
@@ -734,6 +744,7 @@ namespace MMH
         private void Layout_Click(object sender, RoutedEventArgs e)
         {
             if (_layoutStore == null || _orientationStore == null) return;
+            RepairLayoutKeys();
             var window = new LayoutWindow(_layoutStore, _orientationStore, SelectedProfile, AppendLog) { Owner = this };
             window.ShowDialog();
             UpdateCards(); // the card icons show the saved layout
