@@ -145,7 +145,8 @@ namespace MMH
             if (seq != _liveReadSeq) return; // a newer read has started
 
             _liveReadFailed = result == null;
-            _liveDisplays = result;
+            _liveDisplays = result?.State;
+            if (result != null) UpdateDisplayKeys(result.Value.Devices);
             _selectedProfile ??= DetermineActiveProfile().Profile ?? _orientationStore?.LastProfile ?? 1;
             UpdateCards();
             LogActiveProfileIfChanged();
@@ -168,12 +169,13 @@ namespace MMH
             AppendLog($"Active profile: {label} - live displays: {live}");
         }
 
-        private Dictionary<int, (bool Active, bool Primary)>? ReadLiveDisplays()
+        // State: DisplayId -> on/primary. Devices: DisplayId -> (GDI name when on, monitor device path).
+        private (Dictionary<int, (bool Active, bool Primary)> State, Dictionary<int, (string Gdi, string Path)> Devices)? ReadLiveDisplays()
         {
             try
             {
                 var psi = new ProcessStartInfo("powershell.exe",
-                    "-NoProfile -ExecutionPolicy Bypass -Command \"ConvertTo-Json -Compress -InputObject @(Get-DisplayInfo | Select-Object DisplayId,Active,Primary)\"")
+                    "-NoProfile -ExecutionPolicy Bypass -Command \"ConvertTo-Json -Compress -InputObject @(Get-DisplayInfo | Select-Object DisplayId,Active,Primary,GdiDeviceName,DevicePath)\"")
                 {
                     UseShellExecute = false,
                     CreateNoWindow = true,
@@ -185,16 +187,60 @@ namespace MMH
                 p.WaitForExit(10000);
 
                 var map = new Dictionary<int, (bool, bool)>();
+                var devices = new Dictionary<int, (string, string)>();
                 using var doc = JsonDocument.Parse(json);
                 foreach (var d in doc.RootElement.EnumerateArray())
-                    map[d.GetProperty("DisplayId").GetInt32()] = (d.GetProperty("Active").GetBoolean(), d.GetProperty("Primary").GetBoolean());
-                return map;
+                {
+                    int id = d.GetProperty("DisplayId").GetInt32();
+                    map[id] = (d.GetProperty("Active").GetBoolean(), d.GetProperty("Primary").GetBoolean());
+                    devices[id] = (Str(d, "GdiDeviceName"), Str(d, "DevicePath"));
+                }
+                return (map, devices);
+
+                static string Str(JsonElement e, string name) =>
+                    e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
             }
             catch (Exception ex)
             {
                 AppendLog($"Reading live display state failed, falling back to last applied profile: {ex.Message}");
                 return null;
             }
+        }
+
+        // DisplayId (profile slot number) -> monitor key (MonitorInfo.Key, what layouts.json uses).
+        // Kept across reads, so a display that was on once stays matched after it's turned off.
+        private readonly Dictionary<int, string> _displayKeys = new();
+
+        private void UpdateDisplayKeys(Dictionary<int, (string Gdi, string Path)> devices)
+        {
+            var live = MonitorHelper.GetAllMonitors();
+
+            // Displays that are on: exact match through the GDI device name (\\.\DISPLAYn).
+            foreach (var (id, d) in devices)
+            {
+                var m = live.FirstOrDefault(x => d.Gdi.Length > 0 && string.Equals(x.DeviceName, d.Gdi, StringComparison.OrdinalIgnoreCase));
+                if (m != null && !string.IsNullOrEmpty(m.Key)) _displayKeys[id] = m.Key;
+            }
+
+            // Displays that are off: match the hardware id (e.g. DELA114) against the keys the layouts know,
+            // but only when it's unambiguous (two identical monitors share a hardware id).
+            var knownKeys = Enumerable.Range(1, 3).SelectMany(n => _layoutStore?.Get(n) ?? new())
+                .Select(e => e.Key).Concat(live.Select(m => m.Key)).Distinct().ToList();
+            foreach (var (id, d) in devices)
+            {
+                if (_displayKeys.ContainsKey(id)) continue;
+                string hw = HardwareId(d.Path, '#');
+                if (hw.Length == 0 || devices.Values.Count(o => HardwareId(o.Path, '#') == hw) != 1) continue;
+                var keys = knownKeys.Where(k => HardwareId(k, '\\') == hw).ToList();
+                if (keys.Count == 1) _displayKeys[id] = keys[0];
+            }
+        }
+
+        // Second segment of a device path: \\?\DISPLAY#DELA114#... or MONITOR\DELA114\{...}\0004 -> DELA114.
+        private static string HardwareId(string path, char sep)
+        {
+            var parts = path.Split(sep);
+            return parts.Length > 2 ? parts[1].ToUpperInvariant() : "";
         }
 
         // Windows changed the display setup (Win+P, Settings, a monitor plugged in or out...).
@@ -279,29 +325,22 @@ namespace MMH
                 {
                     mini.Children.Add(new TextBlock { Text = "Not set up", FontSize = 11, Foreground = MiniOffBrush });
                 }
-                for (int i = 0; i < enabled.Length && enabled.Any(v => v); i++)
+                else
                 {
-                    bool on = enabled[i], isPrimary = i == primary;
-                    mini.Children.Add(new Border
+                    // Displays that are on and in the profile's saved layout: drawn as arranged there.
+                    var placed = new HashSet<int>();
+                    var layoutView = BuildMiniLayout(n, enabled, primary, placed);
+                    if (layoutView != null) mini.Children.Add(layoutView);
+
+                    // Everything else (off, or no saved position): a plain box, as before.
+                    for (int i = 0; i < enabled.Length; i++)
                     {
-                        Width = 22,
-                        Height = 14,
-                        CornerRadius = new CornerRadius(3),
-                        Margin = new Thickness(0, 0, 4, 0),
-                        Background = on ? (isPrimary ? MiniPrimaryBrush : MiniOnBrush) : Brushes.Transparent,
-                        BorderBrush = on ? MiniPrimaryBrush : MiniOffBrush,
-                        BorderThickness = new Thickness(1),
-                        ToolTip = $"Display {i + 1}: " + (on ? (isPrimary ? "on, primary" : "on") : "off"),
-                        Child = new TextBlock
-                        {
-                            Text = (i + 1).ToString(),
-                            FontSize = 9,
-                            FontWeight = FontWeights.SemiBold,
-                            Foreground = on ? (isPrimary ? Brushes.Black : Brushes.White) : MiniOffBrush,
-                            HorizontalAlignment = HorizontalAlignment.Center,
-                            VerticalAlignment = VerticalAlignment.Center,
-                        }
-                    });
+                        if (placed.Contains(i)) continue;
+                        var box = MiniBox(i, enabled[i], i == primary, 22, 14, "");
+                        box.Margin = new Thickness(0, 0, 4, 0);
+                        box.VerticalAlignment = VerticalAlignment.Center;
+                        mini.Children.Add(box);
+                    }
                 }
 
                 bool isActive = active == n;
@@ -323,6 +362,75 @@ namespace MMH
                 card.BorderThickness = new Thickness(isSelected ? 2 : 1);
             }
         }
+
+        private const double MiniScale = 0.0125;  // 1920x1080 -> 24x13.5 px, about the old fixed box
+        private const double MiniMaxWidth = 96;
+        private const double MiniMaxHeight = 24;
+
+        /// <summary>
+        /// The profile's saved layout in miniature: each display that's on is placed, sized (by resolution)
+        /// and shaped (portrait/landscape) as in the Layout editor. Adds the slots it drew to <paramref name="placed"/>.
+        /// Null when the profile has no saved layout or none of its displays can be matched to it.
+        /// </summary>
+        private FrameworkElement? BuildMiniLayout(int profile, bool[] enabled, int primary, HashSet<int> placed)
+        {
+            var layout = _layoutStore?.Get(profile);
+            if (layout == null) return null;
+
+            var items = new List<(int Slot, LayoutStore.Entry E)>();
+            for (int i = 0; i < enabled.Length; i++)
+            {
+                if (!enabled[i] || !_displayKeys.TryGetValue(i + 1, out var key)) continue;
+                var e = layout.FirstOrDefault(x => x.Key == key);
+                if (e != null && e.Width > 0 && e.Height > 0) items.Add((i, e));
+            }
+            if (items.Count == 0) return null;
+
+            double minX = items.Min(t => t.E.X), minY = items.Min(t => t.E.Y);
+            double bw = items.Max(t => t.E.X + t.E.Width) - minX, bh = items.Max(t => t.E.Y + t.E.Height) - minY;
+            double scale = Math.Min(MiniScale, Math.Min(MiniMaxWidth / bw, MiniMaxHeight / bh));
+
+            var canvas = new Canvas
+            {
+                Width = Math.Round(bw * scale),
+                Height = Math.Round(bh * scale),
+                Margin = new Thickness(0, 0, 6, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            foreach (var (slot, e) in items)
+            {
+                string shape = e.Orientation switch { 1 => "portrait", 2 => "landscape (flipped)", 3 => "portrait (flipped)", _ => "landscape" };
+                // 1px gap so touching monitors stay distinct, as in the Layout editor.
+                var box = MiniBox(slot, true, slot == primary,
+                    Math.Max(6, Math.Round(e.Width * scale) - 1), Math.Max(6, Math.Round(e.Height * scale) - 1),
+                    $", {e.Width}×{e.Height} {shape}");
+                Canvas.SetLeft(box, Math.Round((e.X - minX) * scale));
+                Canvas.SetTop(box, Math.Round((e.Y - minY) * scale));
+                canvas.Children.Add(box);
+                placed.Add(slot);
+            }
+            return canvas;
+        }
+
+        private static Border MiniBox(int slot, bool on, bool isPrimary, double width, double height, string detail) => new()
+        {
+            Width = width,
+            Height = height,
+            CornerRadius = new CornerRadius(Math.Min(3, Math.Min(width, height) / 4)),
+            Background = on ? (isPrimary ? MiniPrimaryBrush : MiniOnBrush) : Brushes.Transparent,
+            BorderBrush = on ? MiniPrimaryBrush : MiniOffBrush,
+            BorderThickness = new Thickness(1),
+            ToolTip = $"Display {slot + 1}: " + (on ? (isPrimary ? "on, primary" : "on") : "off") + detail,
+            Child = new TextBlock
+            {
+                Text = (slot + 1).ToString(),
+                FontSize = 9,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = on ? (isPrimary ? Brushes.Black : Brushes.White) : MiniOffBrush,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            }
+        };
 
         private void EditToggle_Click(object sender, RoutedEventArgs e)
         {
@@ -628,6 +736,7 @@ namespace MMH
             if (_layoutStore == null || _orientationStore == null) return;
             var window = new LayoutWindow(_layoutStore, _orientationStore, SelectedProfile, AppendLog) { Owner = this };
             window.ShowDialog();
+            UpdateCards(); // the card icons show the saved layout
         }
 
         // Manual check: confirmations are saved under the profile applied most recently.

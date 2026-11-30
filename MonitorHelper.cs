@@ -134,12 +134,20 @@ public static class MonitorHelper
         return errors.Count == 0 ? null : string.Join(" ", errors);
     }
 
+    // An output (\\.\DISPLAYn) lists every monitor that was ever attached to it, not only the current one,
+    // so take the one flagged active; fall back to the first if none is.
     private static string? GetMonitorDeviceId(string adapterDeviceName)
     {
-        var dd = new NativeMethods.DISPLAY_DEVICE { cb = Marshal.SizeOf<NativeMethods.DISPLAY_DEVICE>() };
-        if (NativeMethods.EnumDisplayDevices(adapterDeviceName, 0, ref dd, 0) && !string.IsNullOrEmpty(dd.DeviceID))
-            return dd.DeviceID;
-        return null;
+        string? first = null;
+        for (uint i = 0; ; i++)
+        {
+            var dd = new NativeMethods.DISPLAY_DEVICE { cb = Marshal.SizeOf<NativeMethods.DISPLAY_DEVICE>() };
+            if (!NativeMethods.EnumDisplayDevices(adapterDeviceName, i, ref dd, 0)) break;
+            if (string.IsNullOrEmpty(dd.DeviceID)) continue;
+            if ((dd.StateFlags & NativeMethods.DISPLAY_DEVICE_ACTIVE) != 0) return dd.DeviceID;
+            first ??= dd.DeviceID;
+        }
+        return first;
     }
 
     private static NativeMethods.DEVMODE NewDevMode()
@@ -163,6 +171,7 @@ public static class MonitorHelper
         public const uint CDS_UPDATEREGISTRY = 0x00000001;
         public const uint CDS_NORESET = 0x10000000;
         public const int DISP_CHANGE_SUCCESSFUL = 0;
+        public const int DISPLAY_DEVICE_ACTIVE = 0x1;
 
         public delegate bool MonitorEnumDelegate(IntPtr hMonitor, IntPtr hdcMonitor, ref RECT lprcMonitor, IntPtr dwData);
 

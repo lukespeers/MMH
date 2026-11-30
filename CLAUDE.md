@@ -22,6 +22,8 @@ Output: `bin\Debug\net10.0-windows7.0\MMH.exe`. A running MMH.exe locks this fol
   - Windows can't detect a physical rotation of a monitor. Only a change in Windows' own orientation or aspect ratio is detected; the **Check Orientation** button covers the rest.
 - **Monitor layout per profile**: `LayoutWindow` edits a profile's saved layout (position + rotation of each monitor) without touching the screens; `LayoutStore` keeps it in `layouts.json`, keyed by monitor DeviceID. After an Apply, `RestoreSavedLayoutAsync` moves/rotates the monitors that are on (shifted so the current primary stays at 0,0) via `MonitorHelper.ApplyLayout` (`ChangeDisplaySettingsEx` with `CDS_NORESET`, then one apply; no admin), and confirms their orientation so the orientation prompt doesn't ask again.
 - **Main window**: clicking a profile card selects it (Edit mode and the Layout editor work on the selected profile); each card's Apply button applies it. The Active pill comes from the live display state (`Get-DisplayInfo`), not the last profile applied.
+  - Each card's small display icons draw the profile's saved layout (position, portrait/landscape, size by resolution) when it has one; displays that are off or not in the layout are plain boxes. Slots (DisplayConfig `DisplayId`) are matched to layout keys through the GDI device name while a display is on, else through the hardware id in its `DevicePath` (e.g. `DELA114`).
+  - A monitor's key (`MonitorInfo.Key`) is the **active** monitor on its output: `\\.\DISPLAYn` also lists monitors that were attached to it before.
 - **Identify Monitors**: `MonitorBadgeWindow`, a full-screen overlay in the same clover style. Esc or a click closes every monitor's overlay.
 
 ## Files at runtime
